@@ -48,26 +48,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The repo is public, so state (Slack message IDs, the team's reactions) is stored
+      # encrypted with the STATE_KEY secret. Without STATE_KEY it falls back to plain text.
       - name: Load state from the bot-state branch
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
         run: |
           mkdir -p state
           if git fetch --depth=1 origin bot-state 2>/dev/null; then
-            git show FETCH_HEAD:seen.json > state/seen.json || rm -f state/seen.json
+            if git cat-file -e FETCH_HEAD:seen.json.enc 2>/dev/null; then
+              # never carry on with missing state: the bot would treat this as a first run
+              # and the save step would overwrite the real state with a blank one
+              if [ -z "$STATE_KEY" ]; then
+                echo "::error::bot state is encrypted but the STATE_KEY secret is not set"; exit 1
+              fi
+              if ! git show FETCH_HEAD:seen.json.enc | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+                   -pass env:STATE_KEY -out state/seen.json \
+                 || ! python3 -m json.tool state/seen.json >/dev/null; then
+                rm -f state/seen.json
+                echo "::error::could not decrypt bot state with STATE_KEY"; exit 1
+              fi
+            else
+              git show FETCH_HEAD:seen.json > state/seen.json 2>/dev/null || rm -f state/seen.json
+            fi
           fi
 
       - name: Run bot
         env:
           # TARGET=prod posts to #news, anything else (or unset) posts to the test channel
           SLACK_WEBHOOK_URL: ${{ vars.TARGET == 'prod' && secrets.SLACK_WEBHOOK_PROD || secrets.SLACK_WEBHOOK_TEST || secrets.SLACK_WEBHOOK_URL }}
-          SLACK_CHANNEL_ID: ${{ vars.TARGET == 'prod' && vars.SLACK_CHANNEL_PROD || vars.SLACK_CHANNEL_TEST || vars.SLACK_CHANNEL_ID }}
+          # IDs read from secrets first so they're masked in the public run logs; the vars
+          # fallback keeps older setups working
+          SLACK_CHANNEL_ID: ${{ vars.TARGET == 'prod' && (secrets.SLACK_CHANNEL_PROD || vars.SLACK_CHANNEL_PROD) || secrets.SLACK_CHANNEL_TEST || vars.SLACK_CHANNEL_TEST || vars.SLACK_CHANNEL_ID }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          SCOPE_PRIVATE: ${{ secrets.SCOPE_PRIVATE }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.LLM_MODEL }}
           LLM_MAX_TOKENS: ${{ vars.LLM_MAX_TOKENS }}
-          CONTACT_EMAIL: ${{ vars.CONTACT_EMAIL }}
+          CONTACT_EMAIL: ${{ secrets.CONTACT_EMAIL || vars.CONTACT_EMAIL }}
           # operations: unset variables fall back to the defaults in newsbot.py
-          ALERT_USER: ${{ vars.ALERT_USER }}
+          ALERT_USER: ${{ secrets.ALERT_USER || vars.ALERT_USER }}
           START_POSTING_AT: ${{ vars.START_POSTING_AT }}
           PAUSED: ${{ vars.PAUSED }}
           # volume
@@ -108,13 +129,22 @@ jobs:
         # the weekly review is read-only and must never write state, even if it somehow
         # produced a state/seen.json locally
         if: always() && inputs.dry_run != true && github.event_name != 'schedule' && inputs.weekly_review != true && hashFiles('state/seen.json') != ''
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
         run: |
           cp state/seen.json /tmp/seen.json
           git config user.name "news-bot"
           git config user.email "news-bot@users.noreply.github.com"
           git checkout --orphan bot-state-tmp
           git rm -rf --cached . >/dev/null
-          cp /tmp/seen.json seen.json
-          git add seen.json
+          if [ -n "$STATE_KEY" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:STATE_KEY \
+              -in /tmp/seen.json -out seen.json.enc
+            git add seen.json.enc
+          else
+            echo "::warning::STATE_KEY is not set, so bot state is saved in plain text on a public branch"
+            cp /tmp/seen.json seen.json
+            git add seen.json
+          fi
           git commit -m "bot state" >/dev/null
           git push --force origin HEAD:bot-state

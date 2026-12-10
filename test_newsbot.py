@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for newsbot.py's duplicate-detection logic. Standard library only.
+"""Unit tests for newsbot.py: dedup, the commentary backstop, feedback reading, scope
+loading and the post-LLM pipeline. Standard library only, no network.
 
 Run: python3 -m unittest test_newsbot
 """
@@ -128,6 +129,63 @@ class TestCollectFeedback(unittest.TestCase):
         self.assertNotIn(posts[1]["url"], state["feedback"])
         self.assertIn(posts[2]["url"], state["feedback"])
         self.assertEqual(state["feedback"][posts[2]["url"]]["up"], 2)
+
+
+class TestScope(unittest.TestCase):
+    def setUp(self):
+        self._private = os.environ.pop("SCOPE_PRIVATE", None)
+
+    def tearDown(self):
+        os.environ.pop("SCOPE_PRIVATE", None)
+        if self._private is not None:
+            os.environ["SCOPE_PRIVATE"] = self._private
+
+    def test_private_context_is_appended(self):
+        public = newsbot.load_scope()
+        os.environ["SCOPE_PRIVATE"] = "## Company context\nprivate line"
+        self.assertEqual(newsbot.load_scope(), public + "\n\n## Company context\nprivate line")
+
+    def test_scope_leaves_room_for_the_private_part(self):
+        # scope.md is resent on every LLM call; see docs/scope-review.md for the budget
+        self.assertLess(len(newsbot.load_scope()), 6500)
+
+
+class TestPostingPipeline(unittest.TestCase):
+    """keep_approved -> drop_repeats -> fit_budget, the code-level checks after the LLM."""
+
+    def setUp(self):
+        self._env = {k: os.environ.pop(k, None) for k in
+                     ("MAX_POSTS_PER_RUN", "MAX_POSTS_PER_DAY", "MAX_POSTS_PER_WEEKEND_DAY",
+                      "SLACK_CHANNEL_ID", "DOWNGRADE_COMMENTARY", "MAX_PRIORITY")}
+        os.environ["SLACK_CHANNEL_ID"] = "C1"
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            os.environ.pop(k, None)
+            if v is not None: os.environ[k] = v
+
+    def test_filters_dedupes_and_caps(self):
+        t = ts_on("2026-10-07")   # a Wednesday
+        titles = ["Euler exploit drains vault", "Fed proposes stablecoin rule",
+                  "Morpho launches fixed-rate vaults", "Morpho Launches Fixed-Rate Vaults on Base",
+                  "Aave approves v4 migration", "Bitcoin hits a record"]
+        cands = [{"cid": f"c{i}", "id": f"id{i}", "title": title, "source": "S", "ts": t - 3600 + i}
+                 for i, title in enumerate(titles)]
+        decisions = {c["cid"]: {"post": "Bitcoin" not in c["title"], "priority": 1 if "exploit" in c["title"] else 2}
+                     for c in cands}
+        state = {"seen": {}, "posted": [{"title": "Aave governance approves v4 migration", "at": t - 86400, "ch": "C1"}]}
+
+        picks = newsbot.keep_approved(cands, decisions, state, t)
+        self.assertEqual(picks[0]["title"], "Euler exploit drains vault")      # priority 1 first
+        self.assertNotIn("Fed proposes stablecoin rule", [c["title"] for c in picks])  # chatter backstop
+        picks = newsbot.drop_repeats(picks, state, t)
+        self.assertEqual([c["title"] for c in picks],
+                         ["Euler exploit drains vault", "Morpho launches fixed-rate vaults"])
+        os.environ["MAX_POSTS_PER_RUN"] = "1"
+        self.assertEqual([c["title"] for c in newsbot.fit_budget(picks, state, t)],
+                         ["Euler exploit drains vault"])
+        self.assertNotIn("id0", state["seen"])   # picks stay unseen until actually posted
+        self.assertIn("id5", state["seen"])      # rejects are remembered
 
 
 if __name__ == "__main__":

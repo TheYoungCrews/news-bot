@@ -6,14 +6,20 @@ separate bug that briefly stored the file's base64 encoding as its own content) 
 past Groq's 7,000-8,000 tokens-per-minute cap, and every filter call started failing with
 HTTP 413.
 
-**Budget: scope.md stays well under 7,000 characters.** Not "at" the budget -- comfortably
-under it, so normal editing doesn't need a rescue trim. As of 2026-09-22 it's ~5,800.
+**Budget: scope.md plus the `SCOPE_PRIVATE` secret stays well under 7,000 characters.**
+Not "at" the budget -- comfortably under it, so normal editing doesn't need a rescue trim.
+As of 2026-12-10 that's about 5,850 (scope.md ~5,470, the secret ~380).
 
-The budget is on what actually gets sent, not the file's byte count: `newsbot.py` splits
-scope.md on the `<!-- review-log -->` marker and only sends what's above it to the LLM. The
-review log below that marker (date, posts, up/down, what changed, added 2026-10-02) is meant
-to grow every week, so it's exempt -- `wc -c scope.md` now overstates the real budget, check
-`sed -n '1,/<!-- review-log -->/p' scope.md | wc -c` instead.
+Everything in scope.md is sent to the LLM, so the weekly log of what changed lives in
+[review-log.md](review-log.md) instead, where it can grow without costing tokens.
+
+## Public rules, private context
+
+This repo is public. scope.md holds the editorial rules, which are fine to show anyone.
+Company plans, launch status and partner names go in the `SCOPE_PRIVATE` repo secret, which
+`newsbot.py` appends to scope.md at runtime. Never add them back to scope.md, review-log.md
+or a commit message. Edit the secret with `gh secret set SCOPE_PRIVATE`; it counts toward the
+same budget.
 
 ## The rule for every future edit, including the automated review
 
