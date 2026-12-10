@@ -64,8 +64,8 @@ over that stretch, so read it as fewer complaints, not proof of a better filter.
 - **A git branch as the database.** State (what's been seen and posted, the team's
   reactions) is one JSON file on the `bot-state` branch, encrypted because the repo is
   public. No server, no database.
-- **Public rules, private context.** The rules are in this repo. Company plans and partner
-  names live in a repo secret that's appended at runtime.
+- **Public rules, private context.** The rules are in this repo. Anything company-specific
+  lives in a repo secret that's appended at runtime.
 - **Fails loudly.** A feed down for 24 runs in a row, the filter failing 3 runs in a row,
   or a crash each tag the owner in Slack, at most once every 12 hours per problem. If the
   bot token stops working, posts go out through a webhook and an alert says the feedback
@@ -101,31 +101,9 @@ python3 newsbot.py --dry-run --backfill-hours 24 --stub-llm
 the real filter's verdict on every story from the last 24 hours. `--feeds-dir <dir>` reads
 saved feed files instead of fetching.
 
-To run your own copy, fork the repo, add the secrets and variables below, and trigger the
-`news-bot` workflow from an external scheduler (or add a `schedule:` to the workflow). The
-first run only records what's already in the feeds, so it doesn't post a backlog.
-
-**Secrets**
-
-| Name | |
-|---|---|
-| `LLM_API_KEY` | Key for the LLM provider |
-| `SLACK_BOT_TOKEN` | `xoxb-` token with `chat:write` and `reactions:read`; the bot must be in the channel |
-| `SLACK_CHANNEL_PROD`, `SLACK_CHANNEL_TEST` | Channel IDs for each target |
-| `SLACK_WEBHOOK_PROD`, `SLACK_WEBHOOK_TEST` | Fallback webhooks; they post but can't read reactions |
-| `STATE_KEY` | Encrypts the state file. Any long random string. If it's lost, runs fail until you delete the `bot-state` branch, which resets state |
-| `ALERT_USER` | Slack member ID to tag when something breaks |
-| `SCOPE_PRIVATE` | Optional context appended to `scope.md` |
-
-**Variables:** `TARGET` (`prod` or `test`), `PAUSED`, and optional tuning such as
-`LLM_BASE_URL`, `LLM_MODEL`, `MAX_POSTS_PER_DAY` and `MAX_POSTS_PER_RUN`. The full list is
-at the top of `newsbot.py`.
-
-**Operating it** from the workflow's manual run form:
-
-- `dry_run` off and `backfill_hours` set to `test` reposts the last story, to check Slack is wired
-- `post_url` posts one story right away, skipping the filter
-- `repost` and `delete` take part of a posted story's title
-- `weekly_review` posts the Monday recap on demand
+In production it runs as a GitHub Actions workflow. The first run only records what's
+already in the feeds, so it never posts a backlog. Beyond the schedule, the workflow can be
+run by hand to post one specific story right away, repost or delete a story, or send the
+Monday recap on demand. Every setting the bot reads is listed at the top of `newsbot.py`.
 
 Built by Crews Enochs with [Claude Code](https://claude.com/claude-code).
