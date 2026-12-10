@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Lotus #news bot: RSS -> LLM filter -> Slack (headline + link).
+"""Lotus news bot: reads crypto news feeds, asks an LLM which stories matter, posts those to Slack.
+
+One posting run, start to finish (see posting_run):
+  1. fetch every enabled feed in feeds.json and keep items not seen before
+  2. send them to the LLM in batches, with scope.md (the editorial rules), the last
+     10 posted titles and the team's recent thumbs up/down as context
+  3. apply the checks the model can't be trusted with: commentary/regulatory-chatter
+     downgrade, same-story dedup, a daily post budget, a per-run cap
+  4. post what's left as a headline + link card, remember everything in state/seen.json
+
+Each run also reads reactions on the bot's recent posts. Those verdicts go back into
+step 2 on every later run, which is how the filter learns from the team without a
+code change. state/seen.json persists between runs on the bot-state branch (see
+.github/workflows/newsbot.yml, which encrypts it).
 
 Standard library only, so the GitHub Actions job needs no installs.
 
@@ -8,6 +21,8 @@ Environment:
                       posts as itself and reads team reactions on its posts
   SLACK_CHANNEL_ID    channel to post in, e.g. C0123ABCD (the bot must be invited)
   SLACK_WEBHOOK_URL   fallback: incoming webhook, posts only, cannot read reactions
+  SCOPE_PRIVATE       extra editorial context appended to scope.md at runtime, for things
+                      that shouldn't sit in a public repo (company plans, partner names)
   LLM_API_KEY         API key for an OpenAI-compatible chat endpoint (Gemini by default)
   LLM_BASE_URL        default https://generativelanguage.googleapis.com/v1beta/openai/
                       Claude: https://api.anthropic.com/v1   xAI: https://api.x.ai/v1
@@ -48,12 +63,13 @@ FEEDBACK_TTL = 90 * 86400     # remember the team's verdicts this long
 UP = {"+1", "thumbsup", "white_check_mark", "heavy_check_mark", "fire", "100", "eyes", "firecracker"}
 DOWN = {"-1", "thumbsdown", "x", "no_entry", "no_entry_sign", "wastebasket"}
 LLM_ALERT_AFTER = 3        # consecutive failed runs before a Slack warning
-FEED_ALERT_AFTER = 24      # consecutive failed runs (12h at 30 min) before a Slack warning
+FEED_ALERT_AFTER = 24      # consecutive failed runs (about 6h at one run per 15 min) before a Slack warning
 ALERT_COOLDOWN = 12 * 3600 # don't repeat the same warning more often than this
 BATCH = 40
 
 def log(*a): print(*a, file=sys.stderr, flush=True)
 def env(k, d=None): return os.environ.get(k) or d
+def env_flag(k, d=""): return env(k, d).lower() in ("1", "true", "yes")
 def now(): return time.time()
 
 # ---------- fetching and parsing ----------
@@ -133,7 +149,22 @@ def parse_feed(raw, feed):
         })
     return items
 
+def load_feeds():
+    with open(os.path.join(ROOT, "feeds.json")) as f:
+        return [x for x in json.load(f)["feeds"] if x.get("enabled", True)]
+
+def load_scope():
+    """scope.md, plus SCOPE_PRIVATE when set. scope.md is public, so anything about the
+    company that shouldn't be (roadmap, partner names) lives in that secret instead."""
+    with open(os.path.join(ROOT, "scope.md")) as f:
+        scope = f.read().rstrip()
+    private = (env("SCOPE_PRIVATE") or "").strip()
+    return scope + "\n\n" + private if private else scope
+
 # ---------- state ----------
+
+def new_state():
+    return {"seen": {}, "posted": [], "llm_failures": 0, "feed_failures": {}, "alerts": {}}
 
 def load_state():
     try:
@@ -177,13 +208,45 @@ Rules:
 
 PROMPT_TOKEN_BUDGET = 5500   # len(prompt)//4 estimate; Groq's tightest model caps at 7000 TPM
 
-def llm_decide(cands, scope, bad, good, posted_titles):
+def llm_config():
+    """Which provider, key and models to use. Any OpenAI-compatible endpoint works
+    (Groq, Gemini, xAI, OpenRouter), plus Anthropic's native Messages API."""
     base = env("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/").rstrip("/")
-    key = env("LLM_API_KEY")
-    if not key: raise RuntimeError("LLM_API_KEY is not set")
-    models = [m.strip() for m in env("LLM_MODEL", "gemini-flash-latest,gemini-2.5-flash").split(",") if m.strip()]
-    style = env("LLM_API_STYLE", "anthropic" if "api.anthropic.com" in base else "openai")
-    max_tokens = int(env("LLM_MAX_TOKENS", "2500"))   # also counts against Groq's tokens-per-minute limit
+    return {
+        "base": base,
+        "key": env("LLM_API_KEY"),
+        "models": [m.strip() for m in env("LLM_MODEL", "gemini-flash-latest,gemini-2.5-flash").split(",") if m.strip()],
+        "style": env("LLM_API_STYLE", "anthropic" if "api.anthropic.com" in base else "openai"),
+        "max_tokens": int(env("LLM_MAX_TOKENS", "2500")),   # also counts against Groq's tokens-per-minute limit
+    }
+
+def llm_request(cfg, model, prompt, timeout):
+    """Send one prompt to one model. Returns (reply text, raw response); HTTP errors raise."""
+    if cfg["style"] == "anthropic":
+        url = cfg["base"] + "/messages"
+        headers = {"Content-Type": "application/json", "x-api-key": cfg["key"],
+                   "anthropic-version": "2023-06-01"}
+        pick = lambda r: r["content"][0]["text"]
+    else:
+        url = cfg["base"] + "/chat/completions"
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {cfg['key']}"}
+        def pick(r):
+            m = r["choices"][0].get("message", {})
+            return m.get("content") or m.get("reasoning") or ""
+    payload = {"model": model, "max_tokens": cfg["max_tokens"], "temperature": 0,
+               "messages": [{"role": "user", "content": prompt}]}
+    if cfg["style"] != "anthropic" and ("gpt-oss" in model or "reasoning" in model):
+        payload["reasoning_effort"] = "low"   # these models think in tokens we pay for
+    resp = json.loads(http(url, data=json.dumps(payload).encode(), headers=headers, timeout=timeout))
+    return (pick(resp) or "").strip(), resp
+
+def llm_decide(cands, scope, bad, good, posted_titles):
+    """Ask the model to judge every candidate. Returns {candidate id: decision dict}.
+
+    Candidates go in batches of LLM_BATCH. Each model in LLM_MODEL is tried in order,
+    with backoff on rate limits; a candidate the model skips is asked about once more."""
+    cfg = llm_config()
+    if not cfg["key"]: raise RuntimeError("LLM_API_KEY is not set")
     batch = int(env("LLM_BATCH", "12"))
     bad, good, posted_titles = list(bad), list(good), list(posted_titles)   # local, trimmable copies
     warned = False
@@ -207,30 +270,10 @@ def llm_decide(cands, scope, bad, good, posted_titles):
             elif good: good.pop()
             elif len(posted_titles) > 1: posted_titles.pop(0)
         text, last_err = None, None
-        for model in models:
-            if style == "anthropic":   # native Claude Messages API
-                url = base + "/messages"
-                headers = {"Content-Type": "application/json", "x-api-key": key,
-                           "anthropic-version": "2023-06-01"}
-                payload = {"model": model, "max_tokens": max_tokens, "temperature": 0,
-                           "messages": [{"role": "user", "content": prompt}]}
-                pick = lambda r: r["content"][0]["text"]
-            else:                      # OpenAI-compatible (Groq, Gemini, xAI, OpenRouter)
-                url = base + "/chat/completions"
-                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
-                payload = {"model": model, "max_tokens": max_tokens, "temperature": 0,
-                           "messages": [{"role": "user", "content": prompt}]}
-                if "gpt-oss" in model or "reasoning" in model:
-                    payload["reasoning_effort"] = "low"   # these models think in tokens we pay for
-                def pick(r):
-                    m = r["choices"][0].get("message", {})
-                    return m.get("content") or m.get("reasoning") or ""
-            body = json.dumps(payload).encode()
+        for model in cfg["models"]:
             for attempt in range(3):
                 try:
-                    raw = http(url, data=body, timeout=120, headers=headers)
-                    resp = json.loads(raw)
-                    text = (pick(resp) or "").strip()
+                    text, resp = llm_request(cfg, model, prompt, timeout=120)
                     if not text:   # 200 with no usable content: show what came back
                         last_err = f"{model}: empty reply {json.dumps(resp)[:300]}"
                         text = None
@@ -244,7 +287,7 @@ def llm_decide(cands, scope, bad, good, posted_titles):
             if text: break
             log("model failed:", last_err)
         if not text:
-            raise RuntimeError(f"{last_err or 'LLM returned nothing'}{available_models(base, key, style)}")
+            raise RuntimeError(f"{last_err or 'LLM returned nothing'}{available_models(cfg)}")
         parsed = extract_json(text)
         if parsed is None:
             raise RuntimeError(f"no JSON in the reply (model may have run out of tokens thinking): ...{text[-300:]}")
@@ -366,11 +409,11 @@ def extract_json(text):
     """Pull the decisions object out of a reply that may be wrapped in prose or fences."""
     return extract_json_object(text, lambda o: "decisions" in o)
 
-def available_models(base, key, style):
+def available_models(cfg):
     """On failure, ask the provider which models this key can use, to put in the log."""
-    if style == "anthropic": return ""
+    if cfg["style"] == "anthropic": return ""
     try:
-        raw = http(base + "/models", timeout=30, headers={"Authorization": f"Bearer {key}"})
+        raw = http(cfg["base"] + "/models", timeout=30, headers={"Authorization": f"Bearer {cfg['key']}"})
         ids = [m.get("id") for m in json.loads(raw).get("data", []) if m.get("id")]
         return "  | models this key can use: " + ", ".join(sorted(ids)[:60])
     except Exception as e:
@@ -388,35 +431,15 @@ def categorize_titles(titles):
     on a week with dozens of posts. Returns {category: [index,...]} or None on any
     failure, so the review posts without categories rather than not posting at all.
     """
-    base = env("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/").rstrip("/")
-    key = env("LLM_API_KEY")
-    if not key: return None
-    models = [m.strip() for m in env("LLM_MODEL", "gemini-flash-latest,gemini-2.5-flash").split(",") if m.strip()]
-    style = env("LLM_API_STYLE", "anthropic" if "api.anthropic.com" in base else "openai")
-    max_tokens = int(env("LLM_MAX_TOKENS", "2500"))
+    cfg = llm_config()
+    if not cfg["key"]: return None
     numbered = "\n".join(f"{i}: {title}" for i, title in enumerate(titles))
     prompt = ("Group these news headlines into 5 to 7 named categories.\n\n"
               f"{numbered}\n\n"
               'JSON only, no prose: {"Category Name": [0, 2, 5], "Another Category": [1, 3]}')
-    for model in models:
+    for model in cfg["models"]:
         try:
-            if style == "anthropic":
-                url = base + "/messages"
-                headers = {"Content-Type": "application/json", "x-api-key": key,
-                           "anthropic-version": "2023-06-01"}
-                payload = {"model": model, "max_tokens": max_tokens, "temperature": 0,
-                           "messages": [{"role": "user", "content": prompt}]}
-                pick = lambda r: r["content"][0]["text"]
-            else:
-                url = base + "/chat/completions"
-                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
-                payload = {"model": model, "max_tokens": max_tokens, "temperature": 0,
-                           "messages": [{"role": "user", "content": prompt}]}
-                def pick(r):
-                    m = r["choices"][0].get("message", {})
-                    return m.get("content") or m.get("reasoning") or ""
-            raw = http(url, data=json.dumps(payload).encode(), headers=headers, timeout=60)
-            text = (pick(json.loads(raw)) or "").strip()
+            text, _ = llm_request(cfg, model, prompt, timeout=60)
             cats = extract_json_object(text, lambda o: len(o) > 0)
             if cats: return cats
         except Exception as e:
@@ -587,11 +610,9 @@ def post_url(url):
     """Find a specific story by URL in the live feeds and post it right now, bypassing the
     LLM filter -- for a story that needs to be in the channel immediately. Marks it seen and
     posted like a normal pick, so the regular pipeline won't post or judge it again."""
-    with open(os.path.join(ROOT, "feeds.json")) as f:
-        feeds = [x for x in json.load(f)["feeds"] if x.get("enabled", True)]
     target = canonical(url)
     hit = None
-    for feed in feeds:
+    for feed in load_feeds():
         try:
             items = parse_feed(http(feed["url"]), feed)
         except Exception as e:
@@ -607,7 +628,7 @@ def post_url(url):
     except Exception as e:
         log(f"post failed: {e}")
         return 1
-    state = load_state() or {"seen": {}, "posted": [], "llm_failures": 0, "feed_failures": {}, "alerts": {}}
+    state = load_state() or new_state()
     t = now()
     state["seen"][hit["id"]] = t
     state["posted"].append({"title": hit["title"], "source": hit["source"], "url": hit["url"], "at": t, "ch": ch, "ts": ts})
@@ -725,6 +746,13 @@ def weekly_review():
             lines += ["", "*Top keeps:*"]
             lines += [f"- <{p['url']}|{slack_escape(p['title'])}> (+{fb[p['url']]['up']})" for p in top]
 
+        # also the input for the weekly scope.md review, since the state file itself is encrypted
+        downs = sorted((p for p in rated if fb[p["url"]]["down"] > fb[p["url"]]["up"]),
+                       key=lambda p: -fb[p["url"]]["down"])[:5]
+        if downs:
+            lines += ["", "*Thumbs down (fed back to the filter as stories to skip):*"]
+            lines += [f"- {slack_escape(p['title'])} ({p['source']}, -{fb[p['url']]['down']})" for p in downs]
+
         head = "\n".join(lines)
         text = head
         if unrated:
@@ -746,74 +774,32 @@ def weekly_review():
         log(f"weekly review post failed: {e}")
     return 0
 
-# ---------- main ----------
+# ---------- the posting run ----------
 
-def _run():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true", help="print picks, do not post or save state")
-    ap.add_argument("--backfill-hours", type=float, default=0, help="evaluate items from the last N hours even if already seen")
-    ap.add_argument("--stub-llm", action="store_true", help="keyword stand-in for testing plumbing")
-    ap.add_argument("--feeds-dir", help="read <slug>.xml fixtures from this folder instead of fetching")
-    ap.add_argument("--repost", help="repost an already-posted story (matched by title substring) to this run's channel")
-    ap.add_argument("--delete", help="delete a previously-posted story's Slack message (matched by title substring)")
-    ap.add_argument("--post-url", help="find this exact story URL in the live feeds and post it now, bypassing the LLM filter")
-    ap.add_argument("--weekly-review", action="store_true",
-                     help="post the Monday recap of the week's posts and reactions; read-only, posts no stories")
-    a = ap.parse_args()
-    if a.backfill_hours and not a.dry_run:
-        sys.exit("--backfill-hours only works with --dry-run (it would repost stories already in the channel)")
+def holding_until_start():
+    """True while START_POSTING_AT (ET) is in the future: read feeds, post nothing.
+    Used once, to let the bot learn what's already out there before going live."""
+    start_at = env("START_POSTING_AT")           # e.g. 2026-09-21T08:00
+    if not start_at: return False
+    try:
+        when = datetime.fromisoformat(start_at)
+    except ValueError:
+        log(f"START_POSTING_AT is not a date I understand: {start_at!r}")
+        return False
+    if when.tzinfo is None: when = when.replace(tzinfo=EASTERN)
+    holding = now() < when.timestamp()
+    if holding: log(f"holding until {start_at}: reading feeds, posting nothing")
+    return holding
 
-    if a.weekly_review or env("WEEKLY_REVIEW", "").lower() in ("1", "true", "yes"):
-        return weekly_review()
-
-    if env("PAUSED", "").lower() in ("1", "true", "yes"):
-        # kill switch: set the PAUSED repo variable to stop posting without touching code
-        log("PAUSED is set, doing nothing this run")
-        return 0
-
-    if env("BACKFILL_HOURS", "").strip().lower() == "test" and not a.dry_run:
-        return test_post()
-
-    if a.delete:
-        return delete_story(a.delete)
-
-    if a.post_url:
-        return post_url(a.post_url)
-
-    if a.repost:
-        return repost_story(a.repost)
-
-    start_at = env("START_POSTING_AT")           # e.g. 2026-09-21T08:00 (ET); quiet until then
-    holding = False
-    if start_at and not a.dry_run:
-        try:
-            when = datetime.fromisoformat(start_at)
-            if when.tzinfo is None: when = when.replace(tzinfo=EASTERN)
-            holding = now() < when.timestamp()
-            if holding: log(f"holding until {start_at}: reading feeds, posting nothing")
-        except ValueError:
-            log(f"START_POSTING_AT is not a date I understand: {start_at!r}")
-
-    if not a.dry_run and not slack_ready():
-        # nowhere to post yet (Slack app still pending): don't burn model calls on items we can't deliver
-        log("no Slack destination is set, skipping this run")
-        return 0
-
-    with open(os.path.join(ROOT, "feeds.json")) as f: feeds = [x for x in json.load(f)["feeds"] if x.get("enabled", True)]
-    with open(os.path.join(ROOT, "scope.md")) as f: scope = f.read()
-    scope = scope.split("<!-- review-log -->", 1)[0].rstrip()   # history table below is not sent to the LLM
-    state = load_state()
-    first_run = (state is None and not a.backfill_hours) or holding
-    state = state or {"seen": {}, "posted": [], "llm_failures": 0, "feed_failures": {}, "alerts": {}}
-    alerts = []
-    t = now()
-
+def fetch_items(feeds, state, t, alerts, feeds_dir=None):
+    """Every item from every feed. A failing feed is logged and counted, never fatal;
+    it raises a Slack alert once it has failed FEED_ALERT_AFTER runs in a row."""
     items = []
     for feed in feeds:
         try:
-            if a.feeds_dir:
+            if feeds_dir:   # local testing: read <slug>.xml fixtures instead of fetching
                 slug = re.sub(r"[^a-z0-9]+", "", feed["name"].lower())
-                with open(os.path.join(a.feeds_dir, slug + ".xml"), "rb") as f: raw = f.read()
+                with open(os.path.join(feeds_dir, slug + ".xml"), "rb") as f: raw = f.read()
             else:
                 raw = http(feed["url"])
             got = parse_feed(raw, feed)
@@ -825,108 +811,113 @@ def _run():
             state["feed_failures"][feed["name"]] = n
             log(f"{feed['name']}: FAILED ({n} runs) {e}")
             if n >= FEED_ALERT_AFTER and should_alert(state, "feed:" + feed["name"], t):
-                alerts.append(f"The {feed['name']} feed has been failing for {n} runs "
-                              f"(about 12 hours). Other sources are still posting. Error: {str(e)[:140]}")
+                alerts.append(f"The {feed['name']} feed has failed {n} runs in a row. "
+                              f"Other sources are still posting. Error: {str(e)[:140]}")
+    return items
 
-    max_age = float(env("MAX_AGE_HOURS", "36")) * 3600
-    window = a.backfill_hours * 3600 if a.backfill_hours else max_age
+def new_candidates(items, state, t, first_run, backfill_hours=0):
+    """Items worth showing the LLM: fresh and not seen before. Everything else is marked
+    seen so it's never considered again. On the very first run nothing is a candidate,
+    so the bot doesn't dump the feeds' whole backlog into the channel."""
+    window = backfill_hours * 3600 if backfill_hours else float(env("MAX_AGE_HOURS", "36")) * 3600
     uniq = {}
     for it in items: uniq.setdefault(it["id"], it)
     cands = []
     for it in uniq.values():
         fresh = it["ts"] is not None and t - it["ts"] <= window
         if first_run or not fresh:
-            state["seen"].setdefault(it["id"], t)   # too old or bootstrapping: remember, never post
-        elif a.backfill_hours or it["id"] not in state["seen"]:
+            state["seen"].setdefault(it["id"], t)
+        elif backfill_hours or it["id"] not in state["seen"]:
             cands.append(it)
     cands.sort(key=lambda c: c["ts"])
     for i, c in enumerate(cands): c["cid"] = f"c{i+1}"
-
     if first_run:
         log(f"Remembered {len(uniq)} existing items, posting nothing this run.")
     log(f"{len(cands)} new candidates")
+    return cands
 
-    if not a.dry_run: collect_feedback(state, t)
-    picks = []
-    if cands:
-        posted_titles = [f"- {p['title']} ({p['source']})" for p in state["posted"][-10:]]
-        bad, good = feedback_rows(state)
-        try:
-            decide = stub_decide if a.stub_llm else llm_decide
-            dec = decide(cands, scope, bad, good, posted_titles)
-            state["llm_failures"] = 0
-        except Exception as e:
-            state["llm_failures"] += 1
-            log(f"LLM filter FAILED ({state['llm_failures']} runs): {e}")
-            if state["llm_failures"] >= LLM_ALERT_AFTER and should_alert(state, "llm", t):
-                alerts.append(f"The filter has failed {LLM_ALERT_AFTER} runs in a row, so nothing is posting "
-                              f"and stories are queueing up. Usually a bad or rate-limited model key. "
-                              f"Error: {str(e)[:160]}")
-            dec = None
-        if dec is not None:
-            for c in cands:
-                d = dec.get(c["cid"], {})
-                keep = bool(d.get("post")) and not d.get("duplicate")
-                if a.dry_run:
-                    mark = "POST" if keep else "skip"
-                    log(f"[{mark}] p{d.get('priority','-')} {c['source']}: {c['title']}  -- {d.get('reason','')}")
-                pr = int(d.get("priority") or 2)
-                if keep and env("DOWNGRADE_COMMENTARY", "true").lower() in ("1", "true", "yes") \
-                        and looks_like_commentary_or_chatter(c["title"]):
-                    log(f"commentary/regulatory-chatter language, downgrading to priority 3: {c['title']}")
-                    pr = 3
-                if keep and pr > int(env("MAX_PRIORITY", "2")):
-                    log(f"priority {pr}, below the bar: {c['title']}")
-                    keep = False
-                if keep: picks.append((pr, c))
-                else: state["seen"][c["id"]] = t
-            picks.sort(key=lambda x: (x[0], x[1]["ts"]))
-            # the model only sees one batch at a time, so catch duplicates across batches here
-            dupe_threshold = float(env("DUPE_THRESHOLD", "0.42"))
-            deduped = []
-            for _, c in picks:
-                twin = next((k for k in deduped
-                             if is_duplicate(c["title"], c["ts"], k["title"], k["ts"], dupe_threshold)), None)
-                if twin:
-                    log(f"same story as {twin['source']}'s, dropping: {c['title']}")
-                    state["seen"][c["id"]] = t
-                    continue
-                deduped.append(c)
-            # don't repeat a story we already posted in the last week
-            recent = [(p["title"], p["at"]) for p in state["posted"]]
-            fresh = []
-            for c in deduped:
-                twin = next((r for r in recent if is_duplicate(c["title"], c["ts"], r[0], r[1], dupe_threshold)), None)
-                if twin:
-                    log(f"already covered this week, dropping: {c['title']}")
-                    state["seen"][c["id"]] = t
-                    continue
-                fresh.append(c)
-            deduped = fresh
+def ask_llm(cands, state, scope, t, alerts, stub=False):
+    """The LLM's verdict on each candidate, or None if the filter failed this run.
+    Three failed runs in a row raise a Slack alert, since nothing posts meanwhile."""
+    posted_titles = [f"- {p['title']} ({p['source']})" for p in state["posted"][-10:]]
+    bad, good = feedback_rows(state)
+    try:
+        decisions = (stub_decide if stub else llm_decide)(cands, scope, bad, good, posted_titles)
+        state["llm_failures"] = 0
+        return decisions
+    except Exception as e:
+        state["llm_failures"] += 1
+        log(f"LLM filter FAILED ({state['llm_failures']} runs): {e}")
+        if state["llm_failures"] >= LLM_ALERT_AFTER and should_alert(state, "llm", t):
+            alerts.append(f"The filter has failed {LLM_ALERT_AFTER} runs in a row, so nothing is posting "
+                          f"and stories are queueing up. Usually a bad or rate-limited model key. "
+                          f"Error: {str(e)[:160]}")
+        return None
 
-            # daily budget: weekends are quieter, and a single run never floods the channel.
-            # test and prod share state, so only count posts that went to *this* run's
-            # channel -- otherwise test-channel activity (or vice versa) eats prod's budget.
-            weekend = datetime.fromtimestamp(t, timezone.utc).astimezone(EASTERN).weekday() >= 5
-            day_cap = int(env("MAX_POSTS_PER_WEEKEND_DAY", "3") if weekend else env("MAX_POSTS_PER_DAY", "8"))
-            this_channel = env("SLACK_CHANNEL_ID")
-            posted_today = sum(1 for p in state["posted"] if t - p["at"] < 86400 and p.get("ch") == this_channel)
-            room = max(0, day_cap - posted_today)
-            if room < len(deduped):
-                log(f"daily budget: {posted_today}/{day_cap} posted in the last 24h, room for {room}")
-            deduped = deduped[:room]
+def keep_approved(cands, decisions, state, t, dry_run=False):
+    """Candidates the model said to post, at priority MAX_PRIORITY or better, after the
+    commentary backstop. Sorted most important first. Rejects are marked seen."""
+    downgrade = env_flag("DOWNGRADE_COMMENTARY", "true")
+    max_priority = int(env("MAX_PRIORITY", "2"))
+    keeps = []
+    for c in cands:
+        d = decisions.get(c["cid"], {})
+        keep = bool(d.get("post")) and not d.get("duplicate")
+        if dry_run:
+            log(f"[{'POST' if keep else 'skip'}] p{d.get('priority','-')} {c['source']}: {c['title']}  -- {d.get('reason','')}")
+        pr = int(d.get("priority") or 2)
+        if keep and downgrade and looks_like_commentary_or_chatter(c["title"]):
+            log(f"commentary/regulatory-chatter language, downgrading to priority 3: {c['title']}")
+            pr = 3
+        if keep and pr > max_priority:
+            log(f"priority {pr}, below the bar: {c['title']}")
+            keep = False
+        if keep: keeps.append((pr, c))
+        else: state["seen"][c["id"]] = t
+    keeps.sort(key=lambda x: (x[0], x[1]["ts"]))
+    return [c for _, c in keeps]
 
-            cap = int(env("MAX_POSTS_PER_RUN", "2"))
-            for c in deduped[cap:]:
-                # over the per-run cap: leave it unseen so the next run posts it, rather than losing it
-                log(f"over cap, held for next run: {c['title']}")
-            picks = deduped[:cap]
-            picks.sort(key=lambda c: c["ts"])
+def drop_repeats(picks, state, t):
+    """Drop the same story told twice: within this run (the model only sees one batch
+    at a time, so it can't catch cross-batch twins) and against the last week's posts."""
+    threshold = float(env("DUPE_THRESHOLD", "0.42"))
+    kept = []
+    for c in picks:
+        twin = next((k for k in kept if is_duplicate(c["title"], c["ts"], k["title"], k["ts"], threshold)), None)
+        if twin:
+            log(f"same story as {twin['source']}'s, dropping: {c['title']}")
+            state["seen"][c["id"]] = t
+            continue
+        kept.append(c)
+    fresh = []
+    for c in kept:
+        if any(is_duplicate(c["title"], c["ts"], p["title"], p["at"], threshold) for p in state["posted"]):
+            log(f"already covered this week, dropping: {c['title']}")
+            state["seen"][c["id"]] = t
+            continue
+        fresh.append(c)
+    return fresh
 
-    if a.dry_run:
-        log(f"{len(picks)} would post, {len(cands) - len(picks)} filtered out or held.")
-        return 0
+def fit_budget(picks, state, t):
+    """Trim to the daily budget (smaller at weekends) and the per-run cap. Stories cut
+    here stay unseen, so a later run posts them if they still rank."""
+    # test and prod share state, so only count posts that went to *this* run's channel;
+    # otherwise test-channel activity (or vice versa) eats prod's budget
+    weekend = datetime.fromtimestamp(t, timezone.utc).astimezone(EASTERN).weekday() >= 5
+    day_cap = int(env("MAX_POSTS_PER_WEEKEND_DAY", "3") if weekend else env("MAX_POSTS_PER_DAY", "8"))
+    this_channel = env("SLACK_CHANNEL_ID")
+    posted_today = sum(1 for p in state["posted"] if t - p["at"] < 86400 and p.get("ch") == this_channel)
+    room = max(0, day_cap - posted_today)
+    if room < len(picks):
+        log(f"daily budget: {posted_today}/{day_cap} posted in the last 24h, room for {room}")
+    picks = picks[:room]
+    cap = int(env("MAX_POSTS_PER_RUN", "2"))
+    for c in picks[cap:]:
+        log(f"over cap, held for next run: {c['title']}")
+    return sorted(picks[:cap], key=lambda c: c["ts"])
 
+def post_picks(picks, state, t):
+    """Post each story and record it. Returns how many failed (they retry next run)."""
     failed = 0
     for c in picks:
         try:
@@ -939,6 +930,39 @@ def _run():
         except Exception as e:
             failed += 1
             log(f"Slack post failed, will retry next run: {c['title']} ({e})")
+    return failed
+
+def posting_run(a):
+    """The normal 15-minute run. Returns the process exit code."""
+    holding = holding_until_start() if not a.dry_run else False
+    if not a.dry_run and not slack_ready():
+        # nowhere to post yet: don't burn model calls on items we can't deliver
+        log("no Slack destination is set, skipping this run")
+        return 0
+
+    feeds, scope = load_feeds(), load_scope()
+    state = load_state()
+    first_run = (state is None and not a.backfill_hours) or holding
+    state = state or new_state()
+    alerts, t = [], now()
+
+    items = fetch_items(feeds, state, t, alerts, a.feeds_dir)
+    cands = new_candidates(items, state, t, first_run, a.backfill_hours)
+    if not a.dry_run: collect_feedback(state, t)
+
+    picks = []
+    if cands:
+        decisions = ask_llm(cands, state, scope, t, alerts, stub=a.stub_llm)
+        if decisions is not None:
+            picks = keep_approved(cands, decisions, state, t, a.dry_run)
+            picks = drop_repeats(picks, state, t)
+            picks = fit_budget(picks, state, t)
+
+    if a.dry_run:
+        log(f"{len(picks)} would post, {len(cands) - len(picks)} filtered out or held.")
+        return 0
+
+    failed = post_picks(picks, state, t)
     if SLACK_ERRORS and should_alert(state, "slack-token", t):
         alerts.append(f"Slack rejected the bot token (`{SLACK_ERRORS[0][:100]}`), so posts are going through "
                       f"the webhook and team reactions are not being read. Usually a missing scope that needs "
@@ -947,6 +971,42 @@ def _run():
         alert(msg)
     save_state(state)
     return 1 if state["llm_failures"] or failed else 0
+
+# ---------- entry point ----------
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Post filtered crypto news to Slack.")
+    ap.add_argument("--dry-run", action="store_true", help="print picks, do not post or save state")
+    ap.add_argument("--backfill-hours", type=float, default=0, help="evaluate items from the last N hours even if already seen")
+    ap.add_argument("--stub-llm", action="store_true", help="keyword stand-in for testing plumbing")
+    ap.add_argument("--feeds-dir", help="read <slug>.xml fixtures from this folder instead of fetching")
+    ap.add_argument("--repost", help="repost an already-posted story (matched by title substring) to this run's channel")
+    ap.add_argument("--delete", help="delete a previously-posted story's Slack message (matched by title substring)")
+    ap.add_argument("--post-url", help="find this exact story URL in the live feeds and post it now, bypassing the LLM filter")
+    ap.add_argument("--weekly-review", action="store_true",
+                     help="post the Monday recap of the week's posts and reactions; read-only, posts no stories")
+    a = ap.parse_args()
+    if a.backfill_hours and not a.dry_run:
+        sys.exit("--backfill-hours only works with --dry-run (it would repost stories already in the channel)")
+    return a
+
+def _run():
+    a = parse_args()
+    if a.weekly_review or env_flag("WEEKLY_REVIEW"):
+        return weekly_review()
+    if env_flag("PAUSED"):
+        # kill switch: set the PAUSED repo variable to stop posting without touching code
+        log("PAUSED is set, doing nothing this run")
+        return 0
+    if env("BACKFILL_HOURS", "").strip().lower() == "test" and not a.dry_run:
+        return test_post()
+    if a.delete:
+        return delete_story(a.delete)
+    if a.post_url:
+        return post_url(a.post_url)
+    if a.repost:
+        return repost_story(a.repost)
+    return posting_run(a)
 
 def main():
     """Never let a crash be silent: GitHub turns the run red, Slack gets a name to tag."""
