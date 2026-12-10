@@ -4,14 +4,14 @@ Plain English, edited by hand. The filter reads this file every run, so changing
 
 ## Who is reading
 
-The Lotus Labs team, building an onchain credit protocol. Readers already follow crypto Twitter closely -- a story earns a post only if it'd change a decision, pitch, risk assumption or competitive read this week.
+A team working in onchain credit. Readers already follow crypto Twitter closely -- a story earns a post only if it'd change a decision, pitch, risk assumption or competitive read this week.
 
 Room for up to 6 posts a DAY, fewer at weekends. Flooding the channel is the main way this bot fails.
 
 ## Tier 1, always post
 
 - **Credit venue events.** Launches, major versions, shutdowns, migrations or governance changes at: Aave, Morpho, Euler, Spark, Sky, Compound, Fluid, Maple, Gearbox, Notional, Term, Ajna, Tenor, Silo, Kamino, Seamless, Summer.fi.
-- **Structured and fixed-rate credit.** Tranching, senior/junior debt, fixed-rate lending, credit ratings for onchain borrowers, undercollateralized/institutional lending desks moving onchain. Lotus's own category -- bar is low.
+- **Structured and fixed-rate credit.** Tranching, senior/junior debt, fixed-rate lending, credit ratings for onchain borrowers, undercollateralized/institutional lending desks moving onchain. Low bar: post smaller items here too.
 - **Exploits and risk events in lending.** Oracle manipulation, bad collateral, liquidation failures, curated vault losses, depegs, peg breaks. Mechanism matters more than loss size.
 - **Curators and risk managers.** Gauntlet, Steakhouse, Re7, kpk, Block Analitica, Sentora, IntoTheBlock, Credora, RedStone, Chaos Labs, MEV Capital, Veda, YO, Superform, vaults.fyi. New mandates, blowups, methodology fights, consolidation, accountability.
 - **M&A and funding** in credit, risk, vault or security infra, any acquirer; ~$10M+ in DeFi, any size in onchain credit/risk/insurance.
