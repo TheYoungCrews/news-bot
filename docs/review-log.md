@@ -26,3 +26,4 @@ The policy these edits follow is in [scope-review.md](scope-review.md).
 | 2026-11-23 | 31 | 3 up / 0 down | No edit -- zero down-votes again, seventh clean week. Watch items still at 1 occurrence each |
 | 2026-11-30 | 24 | 1 up / 0 down | No edit -- zero down-votes, eighth clean week. Watch items unchanged |
 | 2026-12-07 | n/a | 2 up / 0 down | No edit -- zero down-votes, ninth clean week. Watch items unchanged |
+| 2026-12-14 | 31 | 4 up / 1 down | No edit -- one down-vote ("Wealthsimple Picks Tempo for Canadian-Dollar Stablecoin", a fintech choosing a stablecoin rail; watch item, 1 so far). Earlier watch items unchanged at 1 each. Monday recap did not post on schedule; numbers taken from the state file |
