@@ -28,3 +28,4 @@ The policy these edits follow is in [scope-review.md](scope-review.md).
 | 2026-12-07 | n/a | 2 up / 0 down | No edit -- zero down-votes, ninth clean week. Watch items unchanged |
 | 2026-12-14 | 31 | 4 up / 1 down | No edit -- one down-vote ("Wealthsimple Picks Tempo for Canadian-Dollar Stablecoin", a fintech choosing a stablecoin rail; watch item, 1 so far). Earlier watch items unchanged at 1 each. Monday recap posted hours late (GitHub's scheduler), so numbers came from the state file |
 | 2026-12-21 | 37 | 3 up / 0 down | No edit -- zero down-votes. Watch items unchanged at 1 each (bare "Plans", minor-issuer license grants, fintech picking a stablecoin rail) |
+| 2026-12-28 | 22 | 0 up / 0 down | No edit -- no reactions at all (holiday week). Watch items unchanged at 1 each |
